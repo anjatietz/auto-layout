@@ -19,7 +19,16 @@ import networkx as nx
 
 from . import sbgn
 from .known import find_main_path, norm_name, select_known_cycles
-from .model import DRAIN, EMPTY, Metabolite, Pathway, Roles, canonical, classify, looks_pseudo, sha
+from .model import (
+    EMPTY,
+    Metabolite,
+    Pathway,
+    Roles,
+    canonical,
+    classify,
+    looks_pseudo,
+    sha,
+)
 
 ALGORITHM_VERSION = "sbml-autolayout-0.10"
 Pt = tuple[float, float]
@@ -85,6 +94,40 @@ def arc_bezier(c: Pt, r: float, t0: float, t1: float):
 def wrap(a: float) -> float:
     return (a + math.pi) % (2 * math.pi) - math.pi
 
+def seg_hits_box(c: Pt, hx: float, hy: float, a: Pt, b: Pt) -> bool:
+    """(fork) does segment a-b pass through the axis-aligned box centred at c? (Liang-Barsky)"""
+    dx, dy = b[0] - a[0], b[1] - a[1]
+    t0, t1 = 0.0, 1.0
+    for p_, q_ in ((-dx, a[0] - (c[0] - hx)), (dx, (c[0] + hx) - a[0]),
+                   (-dy, a[1] - (c[1] - hy)), (dy, (c[1] + hy) - a[1])):
+        if abs(p_) < 1e-12:
+            if q_ < 0:
+                return False
+        else:
+            t = q_ / p_
+            if p_ < 0:
+                if t > t1:
+                    return False
+                t0 = max(t0, t)
+            else:
+                if t < t0:
+                    return False
+                t1 = min(t1, t)
+    return True
+
+
+def on_seg(P: "Params", nid: str, q: Pt, a: Pt, b: Pt, tol: float) -> bool:
+    """(fork) does line a-b run through node nid at q? Without a size: the original test."""
+    size = P.node_sizes.get(nid)
+    if not size:
+        return seg_point_dist(q, a, b) < tol
+    return seg_hits_box(q, size[0] / 2 + 3.0, size[1] / 2 + 3.0, a, b)
+
+
+def rxn_half_xy(P: "Params", rid: str) -> Pt:
+    """(fork) half width / height of a reaction node"""
+    size = P.node_sizes.get(rid)
+    return (size[0] / 2, size[1] / 2) if size else (P.rxn_half, P.rxn_half)
 
 # ----------------------------------------------------------------------------- parameters/results
 @dataclass
@@ -136,6 +179,8 @@ class Params:
     box_max: float = 110.0           # sbgn: largest width of a name box (px); longer names wrap
     box_lines: int = 2               # sbgn: at most this many lines per box, then the name is shortened
     port: float = 0.0                # length of the process-node ports (set for sbgn)
+    node_sizes: dict = field(default_factory=dict) # (fork) real node sizes of the viewer: id -> (width, height) in px, metabolites AND
+
 
 
 @dataclass
@@ -468,6 +513,9 @@ def short_text(text: str, n: int) -> str:
 def node_dims(pw: Pathway, P: "Params", mid: str, kind: str) -> tuple:
     """(width, height, lines, shape class) of a node. default notation: circles; sbgn: a box sized
     to the (wrapped, length-limited) name, shape by the species' SBO term"""
+    if kind == "main" and mid in P.node_sizes:          # (fork) the viewer's own box
+        w, h = P.node_sizes[mid]
+        return (float(w), float(h), (), "macromolecule")
     if P.notation != "sbgn" or mid == EMPTY or mid not in pw.metabolites:
         r = P.met_radius if kind == "main" else P.clone_radius + (1.5 if kind == "copy" else 0.0)
         return (2 * r, 2 * r, (), "circle")
@@ -1847,10 +1895,10 @@ def _layout_component(pw: Pathway, P: Params, prev: Previous, roles: dict[str, R
                     seg_point_dist(p_, a_, b_) < tol)
         for i, (r1, m1, a1, b1) in enumerate(A):
             for q, pq in pos.items():
-                if q != m1 and near_seg(pq, a1, b1, tol_m):
+                if q != m1 and (on_seg(P, q, pq, a1, b1, tol_m) if q in P.node_sizes else near_seg(pq, a1, b1, tol_m)):
                     hits += 1
             for r_, pr in rpos.items():          # lines running through another reaction
-                if r_ != r1 and near_seg(pr, a1, b1, tol_r):
+                if r_ != r1 and (on_seg(P, r_, pr, a1, b1, tol_r) if r_ in P.node_sizes else near_seg(pr, a1, b1, tol_r)):
                     hits += 1
             # lines lying on top of each other (collinear overlap) are as bad as crossings
             mid1 = lerp(a1, b1, 0.5)
@@ -1863,7 +1911,7 @@ def _layout_component(pw: Pathway, P: Params, prev: Previous, roles: dict[str, R
                     hits += 1
         for r_ in rids:                          # moved reactions sitting on other lines
             for (r1, m1, a1, b1) in O:
-                if r_ != r1 and near_seg(rpos[r_], a1, b1, tol_r):
+                if r_ != r1 and (on_seg(P, r_, rpos[r_], a1, b1, tol_r) if r_ in P.node_sizes else near_seg(rpos[r_], a1, b1, tol_r)):
                     hits += 1
         return 10.0 * (cr + hits) + 3.0 * sum(misaligned(r) for r in rids) + P.length_weight * sum(dist(a_, b_) for *_, a_, b_ in A) / D
 
@@ -1873,7 +1921,7 @@ def _layout_component(pw: Pathway, P: Params, prev: Previous, roles: dict[str, R
         n = sum(1 for i, (r1, m1, a1, b1) in enumerate(segs) for (r2, m2, a2, b2) in segs[i + 1:]
                 if r1 != r2 and m1 != m2 and segs_cross(a1, b1, a2, b2))
         return n + 2 * sum(1 for r1, m1, a1, b1 in segs for r_, q in rpos.items()
-                           if r_ != r1 and seg_point_dist(q, a1, b1) < P.rxn_half + 4)
+                           if r_ != r1 and on_seg(P, r_, q, a1, b1, P.rxn_half + 4))
 
     def clear_all(moved: set) -> bool:
         for m in moved:
@@ -2085,8 +2133,8 @@ def _layout_component(pw: Pathway, P: Params, prev: Previous, roles: dict[str, R
                 if r1 != r2 and m1 != m2 and segs_cross(a1, b1, a2, b2))
         for r_, m_, a_, b_ in segs:
             own = roles[r_].main_sub + roles[r_].main_prod
-            n += sum(1 for o, q in pos.items() if o not in own and seg_point_dist(q, a_, b_) < 16)
-            n += 2 * sum(1 for o, q in rpos.items() if o != r_ and seg_point_dist(q, a_, b_) < P.rxn_half + 4)
+            n += sum(1 for o, q in pos.items() if o not in own and on_seg(P, o, q, a_, b_, 16))
+            n += 2 * sum(1 for o, q in rpos.items() if o != r_ and on_seg(P, o, q, a_, b_, P.rxn_half + 4))
         return n
 
     # straightened reactions (see above) whose straight position still sits badly after the search
@@ -2283,13 +2331,15 @@ def _layout_component(pw: Pathway, P: Params, prev: Previous, roles: dict[str, R
                                  for r_ in (rid_,) if seg_point_dist(c_, a1, b1) < 2)
                     on_line = sum(1 for (r1, m1, a1, b1) in all_segs_m + mod_lines
                                   if (r1, m1) != skip_line and seg_point_dist(c_, a1, b1) < P.met_radius + 6)
-                    thru = sum(1 for k2, q in pos.items() if k2 != skip and seg_point_dist(q, c_, R0) < P.met_radius + 4
+                    thru = sum(1 for k2, q in pos.items() if k2 != skip and on_seg(P, k2, q, c_, R0, P.met_radius + 4)
                                and dist(q, c_) > 1) + \
-                        sum(1 for r2, q in rpos.items() if r2 != rid_ and seg_point_dist(q, c_, R0) < P.rxn_half + 4)
+                        sum(1 for r2, q in rpos.items() if r2 != rid_ and on_seg(P, r2, q, c_, R0, P.rxn_half + 4))
                     # crossings cannot be repaired later, touching nodes can (overlap resolution)
                     cost = 150 * (cross + thru) + 60 * on_line + 40 * near + k_ + 0.5 * abs(along)
                     if best_ is None or cost < best_[0]:
                         best_ = (cost, c_)
+        
+        assert best_ is not None
         return best_[1]
 
     def line_ok(a_, rid_, m_):
@@ -2300,9 +2350,9 @@ def _layout_component(pw: Pathway, P: Params, prev: Previous, roles: dict[str, R
         for (r1, m1, a1, b1) in all_segs_m + mod_lines:
             if r1 != rid_ and m1 != m_ and segs_cross(a_, b_, a1, b1):
                 return False
-        if any(k_ != m_ and seg_point_dist(q, a_, b_) < P.met_radius + 4 for k_, q in pos.items()):
+        if any(k_ != m_ and on_seg(P, k_, q, a_, b_, P.met_radius + 4) for k_, q in pos.items()):
             return False
-        if any(r_ != rid_ and seg_point_dist(q, a_, b_) < P.rxn_half + 4 for r_, q in rpos.items()):
+        if any(r_ != rid_ and on_seg(P, r_, q, a_, b_, P.rxn_half + 4) for r_, q in rpos.items()):
             return False
         return True
 
@@ -2414,6 +2464,7 @@ def _layout_component(pw: Pathway, P: Params, prev: Previous, roles: dict[str, R
             v += sum(1 for a_, b_ in main_segments() if seg_point_dist(cand, a_, b_) < 15 and dist(a_, rpos[rid]) > 1e-6)
             if best is None or v < best[0]:
                 best = (v, d, cand)
+        assert best is not None
         rpos[rid] = best[2]
         raxis[rid] = best[1] if anchor in ro.main_sub else neg(best[1])
 
@@ -2484,6 +2535,7 @@ def _layout_component(pw: Pathway, P: Params, prev: Previous, roles: dict[str, R
                 sc = conflicts(rid, pts)
             if best is None or sc < best[0]:
                 best = (sc, n, pts)
+        assert best is not None
         L.rxn_side[rid] = best[1]
         # a reaction kept where it was keeps its cofactor copies where they were, too (even if the
         # reaction's axis changed because new reactions made one of its partners a main compound)
@@ -2568,7 +2620,7 @@ def resolve_node_overlaps(L: Layout, P: Params, pos, rpos, raxis, ctx, pin_met, 
 
     def items():
         out = [("M", m, P.met_radius) for m in sorted(pos)]
-        out += [("R", r, P.rxn_half * 1.42) for r in sorted(rpos)]
+        out += [("R", r, max(rxn_half_xy(P, r)) * 1.42) for r in sorted(rpos)]
         out += [("C", i, P.clone_radius + (1.5 if c.far else 0)) for i, c in enumerate(L.clones)]
         return out
 
@@ -2580,6 +2632,8 @@ def resolve_node_overlaps(L: Layout, P: Params, pos, rpos, raxis, ctx, pin_met, 
         """half width / height of the node (sbgn boxes); circles: the radius both ways"""
         k, i, r = it
         if not L.sbgn or k == "R":
+            if k == "R" and i in P.node_sizes:
+                return rxn_half_xy(P, i)
             return (r, r) if not L.sbgn else (P.rxn_half + 2, P.rxn_half + 2)
         w_, h_, _, _ = L.met_dims(i) if k == "M" else L.clone_dims(L.clones[i])
         return (w_ / 2, h_ / 2)
@@ -2827,7 +2881,8 @@ def place_labels(L: Layout, ctx, attach, S, side_rot, prev: Previous, lab_pref: 
     P, pw = L.params, L.pathway
     # nodes as (centre, half width, half height, circle?)
     nodes = [(p, *(lambda d: (d[0] / 2, d[1] / 2))(L.met_dims(m)), not L.sbgn) for m, p in L.met_pos.items()]
-    nodes += [(p, P.rxn_half * 1.42, P.rxn_half * 1.42, True) for p in L.rxn_pos.values()]
+    nodes += [(p, *rxn_half_xy(P, r), False) if r in P.node_sizes else (p, P.rxn_half * 1.42, P.rxn_half * 1.42, True)
+              for r, p in L.rxn_pos.items()]
     nodes += [(c.pos, *(lambda d: (d[0] / 2, d[1] / 2))(L.clone_dims(c)), not L.sbgn or c.species == EMPTY
                or c.role.startswith("drain")) for c in L.clones]
     edge_pts = [q for e in L.edges for s_ in e.segs for q in bezier_points(s_, 12)]
