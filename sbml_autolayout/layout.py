@@ -1673,14 +1673,31 @@ def _layout_component(pw: Pathway, P: Params, prev: Previous, roles: dict[str, R
         blocked = any(o not in (u, v) and seg_point_dist(q, pos[u], pos[v]) < 0.3 * D for o, q in pos.items())
         ks = [((i_ // 2) + 1) * (1 if i_ % 2 == 0 else -1) for i_ in range(n_)] if blocked else \
             [j - (n_ - 1) / 2 for j in range(n_)]
+        # equal distances between the parallel reactions, in whole half-grid cells (reactions sit on the
+        # half grid): snapping each offset separately would make the gaps uneven
+        step_par = 2 * P.side_offset + 4
+        if P.grid > 0:
+            hg_ = P.grid * D / 2
+            cell_ = hg_ if all(abs(k_ - round(k_)) < 1e-9 for k_ in ks) else 2 * hg_   # n even: +-0.5 steps
+            step_par = cell_ * max(1, round(step_par / cell_))
         for j, rid in enumerate(sorted(rids_g, key=lambda r: (-W[r], r))):
             k_ = ks[j]
-            off = mul(perp, k_ * (2 * P.side_offset + 4))
+            off = mul(perp, k_ * step_par)
             mid_of[rid] = (u, v, off)
             if abs(k_) > 1e-9:
                 par_side[rid] = mul(perp, 1 if k_ > 0 else -1)
             else:
                 par_side.pop(rid, None)
+
+    # reactions drawn beside a line that skips metabolites (GAPDH variants GAP -> 3PG past
+    # 1,3-bisphosphoglycerate): they sit level with the skipped metabolite(s), not at the midpoint,
+    # so they form one row with it even if the two steps of the main line differ in length
+    bypass_of: dict[str, list] = {}
+    for rid, (u, v, off) in sorted(mid_of.items()):
+        if abs(off[0]) + abs(off[1]) > 1e-9 and u in pos and v in pos:
+            inner = sorted(o for o, q in pos.items() if o not in (u, v) and seg_point_dist(q, pos[u], pos[v]) < 0.3 * D)
+            if inner:
+                bypass_of[rid] = inner
 
     multi = {rid for rid in rpos if rid not in L.ring_rxn and rid not in pin_rxn and rid not in ring_side
              and len(roles[rid].main_sub) + len(roles[rid].main_prod) >= 3
@@ -1743,11 +1760,21 @@ def _layout_component(pw: Pathway, P: Params, prev: Previous, roles: dict[str, R
         if g > 0 and rid not in pin_rxn and rid not in L.ring_rxn and rid not in ring_side:
             rpos[rid] = (snap(rpos[rid][0], g / 2), snap(rpos[rid][1], g / 2))
 
+    def mid_point(rid, u, v) -> Pt:
+        inner = [pos[o] for o in bypass_of.get(rid, ()) if o in pos]
+        if inner:
+            ab = sub(pos[v], pos[u])
+            L2 = dot(ab, ab)
+            if L2 > 1e-9:
+                t = max(0.15, min(0.85, dot(sub(mean(inner), pos[u]), ab) / L2))
+                return lerp(pos[u], pos[v], t)
+        return lerp(pos[u], pos[v], 0.5)
+
     def recentre():
         for rid, (u, v, off) in mid_of.items():      # re-centre reactions between their metabolites
             if rid in pin_rxn or rid in multi or u not in pos or v not in pos:
                 continue
-            rpos[rid] = add(lerp(pos[u], pos[v], 0.5), off)
+            rpos[rid] = add(mid_point(rid, u, v), off)
             ax = unit(sub(pos[v], pos[u]))
             raxis[rid] = ax if dot(ax, ax) else raxis[rid]
         for rid in multi:
@@ -2235,7 +2262,7 @@ def _layout_component(pw: Pathway, P: Params, prev: Previous, roles: dict[str, R
         need_len: dict[tuple, float] = {}
         for x, y in links:
             inner = sum(1 for o, q in pos.items() if o not in (x, y) and seg_point_dist(q, pos[x], pos[y]) < 0.3 * D)
-            f_ = 1.5 if (n_par[(x, y)] >= 3 or inner) else 1.0
+            f_ = 1.5 if n_par[(x, y)] >= 3 else 1.0      # a bypass needs no more than its steps
             need_len[(x, y)] = D0 * f_ * (inner + 1)
         base_bad = bad_count()
         for axis_ in (1, 0):
@@ -2280,6 +2307,73 @@ def _layout_component(pw: Pathway, P: Params, prev: Previous, roles: dict[str, R
                         break
                 if not done:
                     break
+
+    # ---------------------------------------------------------------- equal steps
+    # a metabolite between two linked neighbours on one straight line (GAP - 1,3-BPG - 3PG) sits
+    # halfway between them, on the grid: equal steps along the line, and the reactions beside it stay
+    # in one row with it. Its own branch moves with it; nothing may get worse (crossings, lines
+    # through nodes, touching nodes).
+    if not pin_met and not pin_rxn and len(pos) > 2:
+        nbl: dict[str, set] = {}
+        for rid_ in rpos:
+            ro_ = roles[rid_]
+            for s_ in ro_.main_sub:
+                for p_ in ro_.main_prod:
+                    if s_ in pos and p_ in pos and s_ != p_:
+                        nbl.setdefault(s_, set()).add(p_)
+                        nbl.setdefault(p_, set()).add(s_)
+        hg = g if g > 0 else 0.0               # metabolites stay on the grid
+
+        def triples_now():
+            out_ = []
+            for m2 in sorted(nbl):
+                for k2 in (0, 1):
+                    o2 = 1 - k2
+                    same2 = [q for q in nbl[m2] if abs(pos[q][k2] - pos[m2][k2]) < 0.5]
+                    lo2 = [q for q in same2 if pos[q][o2] < pos[m2][o2] - 0.5]
+                    hi2 = [q for q in same2 if pos[q][o2] > pos[m2][o2] + 0.5]
+                    if lo2 and hi2:
+                        out_.append((max(lo2, key=lambda q: (pos[q][o2], q)), m2,
+                                     min(hi2, key=lambda q: (pos[q][o2], q))))
+            return out_
+
+        def unevenness() -> float:
+            return sum(abs(dist(pos[a2], pos[m2]) - dist(pos[m2], pos[b2])) for a2, m2, b2 in triples_now())
+        for _ in range(3):
+            changed_eq = False
+            for m_ in sorted(nbl):
+                if m_ in L.ring_met or ctx.get(m_) in ("ring", "anchor", "regulon", "ladder") or m_ in inside_mets:
+                    continue
+                for k_ax in (0, 1):             # 0: vertical line (same x), 1: horizontal (same y)
+                    o_ax = 1 - k_ax
+                    same = [q for q in nbl[m_] if abs(pos[q][k_ax] - pos[m_][k_ax]) < 0.5]
+                    lo_ = [q for q in same if pos[q][o_ax] < pos[m_][o_ax] - 0.5]
+                    hi_ = [q for q in same if pos[q][o_ax] > pos[m_][o_ax] + 0.5]
+                    if not lo_ or not hi_:
+                        continue
+                    a_ = max(lo_, key=lambda q: (pos[q][o_ax], q))
+                    b_ = min(hi_, key=lambda q: (pos[q][o_ax], q))
+                    mid_v = (pos[a_][o_ax] + pos[b_][o_ax]) / 2
+                    if hg > 0:
+                        mid_v = round(mid_v / hg) * hg
+                    dv = mid_v - pos[m_][o_ax]
+                    if abs(dv) < 0.5:
+                        continue
+                    grp = [x for x in (subtree(m_) if m_ in movable2 else [m_]) if x != a_ and x != b_] or [m_]
+                    if m_ not in grp:
+                        grp.append(m_)
+                    shift_ = (0.0, dv) if o_ax == 1 else (dv, 0.0)
+                    sn_ = (dict(pos), dict(rpos), dict(raxis))
+                    before_, uneven0 = bad_total(), unevenness()
+                    for x in grp:
+                        pos[x] = add(pos[x], shift_)
+                    recentre()
+                    if clear_all(set(grp)) and bad_total() <= before_ and unevenness() < uneven0 - 0.5:
+                        changed_eq = True
+                        continue
+                    pos.update(sn_[0]); rpos.update(sn_[1]); raxis.update(sn_[2])
+            if not changed_eq:
+                break
 
     # ---------------------------------------------------------------- redox ladders
     # a chain of 2:2 reactions where neighbours hand a redox pair on (photosynthetic electron
