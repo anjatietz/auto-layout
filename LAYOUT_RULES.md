@@ -6,7 +6,7 @@ option or code section where it can be changed.
 
 ---
 
-## A. Hard rules
+## A. Hard rules (never broken)
 
 1. **Reproducible.** The same input with the same settings always gives the same picture. There is no
    randomness; even the annealing step uses a fixed seed. Every result carries `pathway_hash`,
@@ -105,7 +105,9 @@ and a bent main line costs more than a bent branch.
 ## E. Symmetry patterns
 
 1. **Parallel reactions** between the same two metabolites are placed symmetrically around the
-   straight line (diamond shape).
+   straight line (diamond shape), with equal gaps between them in whole half-grid cells.
+   Reactions beside a line that skips a metabolite (the GAPDH variants GAP → 3PG past
+   1,3-bisphosphoglycerate) sit level with the skipped metabolite, so they form one row with it.
 2. **Y-shaped forks.** With two partners on one side and one on the other, the single partner moves
    to the middle of the row if it belongs to nothing else, so the reaction sits centred underneath.
    A reaction with ≥ 3 main partners sits centred between the substrate row and the product row.
@@ -125,11 +127,14 @@ and a bent main line costs more than a bent branch.
 1. **Grid.** Metabolites snap to a grid (`--grid`, 0.5 × spacing; reactions use half a cell). Circles
    and pins stay where they are.
 2. **Compaction.** Empty rows/columns left over are removed in whole grid cells. Every link keeps at
-   least the base spacing (1.5× for ≥ 3 parallel reactions and for bypasses). Circles and fans move as
-   rigid blocks. No crossing, line through a node or node contact is added.
-3. **Automatic enlarging.** If more than 8 % of a part's labels had to move away from their node
+   least the base spacing (1.5× for ≥ 3 parallel reactions; a bypass needs only as much as its steps).
+   Circles and fans move as rigid blocks. No crossing, line through a node or node contact is added.
+3. **Equal steps.** A metabolite between two linked neighbours on one straight line moves halfway
+   between them, staying on the grid and taking its branch with it. This only happens if it makes
+   the spacing more even overall and adds no crossing, line through a node or node contact.
+4. **Automatic enlarging.** If more than 8 % of a part's labels had to move away from their node
    (leader lines), that part gets 25 % more room (at most twice).
-4. **Density.** `--density` scales all distances (> 1 = tighter); node and font sizes stay the same.
+5. **Density.** `--density` scales all distances (> 1 = tighter); node and font sizes stay the same.
 
 ## G. Placement of separate parts
 

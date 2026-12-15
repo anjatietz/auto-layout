@@ -531,10 +531,27 @@ def shape_border(cls: str, hx: float, hy: float, u: Pt) -> float:
     return sbgn.border(cls, hx, hy, unit(u) if dot(u, u) > 0 else (1.0, 0.0))
 
 
+# short forms for cofactor copies, by ChEBI id (in addition to model.CHEBI_SHORT)
+COPY_SHORT = {
+    "29888": "PPi", "18367": "Pi", "15422": "ATP", "16761": "ADP", "16027": "AMP", "17677": "CTP",
+    "17361": "CMP", "15846": "NAD+", "16908": "NADH", "18009": "NADP+", "16474": "NADPH",
+    # isoprenoid building blocks, when drawn as cofactor copies
+    "16584": "IPP", "128769": "IPP", "16057": "DMAPP", "57623": "DMAPP", "17211": "GPP", "58057": "GPP",
+    "17407": "FPP", "175763": "FPP", "48861": "GGPP", "58756": "GGPP",
+}
+
+
+def copy_short(m: Metabolite) -> str:
+    s_ = m.short()
+    if s_ != m.name:
+        return s_
+    return next((COPY_SHORT[c] for c in m.chebi if c in COPY_SHORT), m.name)
+
+
 def display_name(pw: Pathway, mid: str, P: "Params", clone: bool = False) -> str:
     m = pw.metabolites[mid]
-    if clone and pw.is_currency(mid):
-        text = m.short()
+    if clone and (pw.is_currency(mid) or copy_short(m) != m.name):     # cofactor copy: short form (IPP, PPi)
+        text = copy_short(m)
     elif P.label_mode == "id":
         text = m.base or mid
     else:
@@ -1332,14 +1349,24 @@ def _layout_component(pw: Pathway, P: Params, prev: Previous, roles: dict[str, R
     def rot90(a: Pt, s: int) -> Pt:
         return (-a[1] * s, a[0] * s)
 
+    n_links: dict[str, int] = {}
+    for ro_ in roles.values():
+        for m_ in set(ro_.main_sub + ro_.main_prod):
+            n_links[m_] = n_links.get(m_, 0) + 1
+
     def dir_prefs(anchor_id: str) -> list[Pt]:
         c = ctx.get(anchor_id, "branch")
         a = attach.get(anchor_id, F)
         if c == "ring":
             return [a, rot90(a, 1), rot90(a, -1)]
+        # a crowded metabolite (>= 5 links) also offers the 45-degree directions (one grid step each
+        # way), so its many branches get regular angles instead of arbitrary ones
+        crowded = n_links.get(anchor_id, 0) >= 5
         if c == "backbone":
-            return [S, neg(S), F, neg(F)]
-        return [a, mul(neg(side_rot(a)), 1), side_rot(a), neg(a)]
+            out_ = [S, neg(S), F, neg(F)]
+            return out_ + ([add(S, F), add(neg(S), F), add(S, neg(F)), add(neg(S), neg(F))] if crowded else [])
+        r_ = neg(side_rot(a))
+        return [a, r_, side_rot(a), neg(a)]
 
     def step_len(anchor_id: str, d: Pt, new_id: str | None) -> float:
         """Distance for a new node: along label direction (perpendicular to labels) the plain spacing,
@@ -1368,6 +1395,8 @@ def _layout_component(pw: Pathway, P: Params, prev: Previous, roles: dict[str, R
                 # conflicts weigh more than length, but every extra step length costs:
                 # no unnecessarily long edges, and never a disconnected node
                 v = violations(pos[anchor_id], cand) * 3 + P.length_penalty * (k - extra_len[0])
+                if abs(d[0]) > 1e-9 and abs(d[1]) > 1e-9:
+                    v += 6.0          # 45 degrees only where the straight directions are taken
                 # other partners already drawn pull the node towards them (loops close compactly)
                 v += P.partner_pull * sum(max(0.0, dist(cand, pos[q]) / D - 1.0) for q in partners_of(new_id)
                                           if q != anchor_id and q in pos) if new_id else 0.0
@@ -1894,8 +1923,12 @@ def _layout_component(pw: Pathway, P: Params, prev: Previous, roles: dict[str, R
         if len(ro.main_sub) == 1 and len(ro.main_prod) == 1:
             a_, b_ = pos.get(ro.main_sub[0]), pos.get(ro.main_prod[0])
             if a_ and b_ and abs(a_[0] - b_[0]) > 0.5 and abs(a_[1] - b_[1]) > 0.5:
-                # a bent main line is worse than a bent branch
-                bad += 3 if ctx.get(ro.main_sub[0]) == ctx.get(ro.main_prod[0]) == "backbone" else 1
+                # a bent main line is worse than a bent branch; a branch at exactly 45 degrees is
+                # regular (octilinear), any other angle is not
+                if ctx.get(ro.main_sub[0]) == ctx.get(ro.main_prod[0]) == "backbone":
+                    bad += 3
+                elif abs(abs(a_[0] - b_[0]) - abs(a_[1] - b_[1])) > 0.5:
+                    bad += 1
         else:
             for row in (ro.main_sub, ro.main_prod):   # rows of partners should share x or y
                 pts = [pos[m] for m in row if m in pos]
@@ -2519,6 +2552,83 @@ def _layout_component(pw: Pathway, P: Params, prev: Previous, roles: dict[str, R
         return far
 
     far_map = {rid: far_of(rid) for rid in sorted(rpos)}
+    # a crowded metabolite (>= 5 links) cannot reach all its end products with straight or 45-degree
+    # lines: an end product left at an odd angle and far away keeps its reaction next to it and gets a
+    # copy of the crowded metabolite instead of a long slanted line across the map
+    # A crowded metabolite (>= 5 links) cannot reach all its end products with straight lines. An
+    # end product left at an odd angle (not straight, not 45 degrees) first tries a free spot at a
+    # regular angle from it (straight or 45 degrees, 1-3 steps away, line crossing nothing); if there
+    # is none, it moves with its reaction to a free spot close by and gets a copy of the crowded
+    # metabolite instead of a long slanted line across the map.
+    D0 = P.base_spacing or D
+    gi = g if g > 0 else D0 / 2
+    deg_: dict[str, int] = {}
+    for rid in rpos:
+        for m in set(roles[rid].main_sub + roles[rid].main_prod):
+            deg_[m] = deg_.get(m, 0) + 1
+
+    def odd_angle(p_, q_) -> bool:
+        dx_, dy_ = abs(p_[0] - q_[0]), abs(p_[1] - q_[1])
+        return dx_ > 0.5 and dy_ > 0.5 and abs(dx_ - dy_) > 0.5
+
+    for rid in sorted(rpos):
+        ro = roles[rid]
+        if rid in pin_rxn or rid in L.ring_rxn or len(ro.main_sub) != 1 or len(ro.main_prod) != 1:
+            continue
+        u, v = ro.main_sub[0], ro.main_prod[0]
+        if u not in pos or v not in pos or u in pin_met or v in pin_met:
+            continue
+        for leaf, hub in ((u, v), (v, u)):
+            if deg_.get(leaf, 0) != 1 or deg_.get(hub, 0) < 5 or not odd_angle(pos[leaf], pos[hub]):
+                continue
+            others_m = {k_: q for k_, q in pos.items() if k_ not in (leaf, hub)}
+            others_r = [q for k_, q in rpos.items() if k_ != rid]
+            segs_o = [(a_, b_) for r_, m_, a_, b_ in segs_of([r for r in rpos if r != rid])]
+
+            def clear_spot(q, rad=0.7 * D0) -> bool:
+                return all(dist(q, p_) >= rad for p_ in others_m.values()) and \
+                    all(dist(q, p_) >= 0.4 * rad for p_ in others_r)
+
+            def clear_line(a_, b_) -> bool:
+                return all(seg_point_dist(q, a_, b_) >= 0.3 * D0 for q in others_m.values()) and \
+                    all(seg_point_dist(q, a_, b_) >= P.rxn_half + 4 for q in others_r) and \
+                    not any(segs_cross(a_, b_, c_, d_) for c_, d_ in segs_o)
+            best_q = None
+            for k_ in (1.0, 1.5, 2.0, 2.5, 3.0):
+                for d_ in ((1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (1, -1), (-1, 1), (-1, -1)):
+                    q = add(pos[hub], mul(d_, k_ * D0))
+                    q = (round(q[0] / gi) * gi, round(q[1] / gi) * gi)
+                    if odd_angle(q, pos[hub]) or not clear_spot(q) or not clear_line(pos[hub], q):
+                        continue
+                    key = (k_, dist(q, pos[leaf]))
+                    if best_q is None or key < best_q[0]:
+                        best_q = (key, q)
+                if best_q is not None:
+                    break
+            if best_q is not None:
+                pos[leaf] = best_q[1]
+                recentre()
+                continue
+            if dist(pos[leaf], pos[hub]) <= 1.5 * D0:
+                continue
+            # no regular spot: a copy of the hub, and the end product close by
+            best_i = None
+            kmax = int(3 * D0 / gi) + 1
+            for i_ in range(-kmax, kmax + 1):
+                for j_ in range(-kmax, kmax + 1):
+                    q = (pos[hub][0] + i_ * gi, pos[hub][1] + j_ * gi)
+                    dq = dist(q, pos[hub])
+                    if dq < 1.2 * D0 or dq > 3 * D0 or not clear_spot(q):
+                        continue
+                    if not any(clear_spot(add(q, mul(d_, D / 2)), 0.45 * D0) and
+                               clear_spot(add(q, mul(d_, D)), 0.45 * D0) for d_ in (F, neg(F), S, neg(S))):
+                        continue
+                    key = (round(dq, 1), i_, j_)
+                    if best_i is None or key < best_i[0]:
+                        best_i = (key, q)
+            if best_i is not None:
+                pos[leaf] = best_i[1]
+                far_map[rid].add(hub)
     # very long, redundant lines: replace by a copy only if the reaction and the metabolite stay
     # connected through other drawn lines (never for a bridge such as a fold turn or a lone branch)
     if P.max_link > 0:
