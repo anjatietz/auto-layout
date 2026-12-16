@@ -68,4 +68,11 @@ def import_escher(path: str) -> tuple[Pathway, dict]:
     raw = {"id": re.sub(r"\W", "_", head.get("map_name", "escher_map")), "name": head.get("map_name", ""),
            "hide": hide, "metabolites": dict(sorted(mets.items())), "reactions": reactions,
            "source": {"escher": path.rsplit("/", 1)[-1]}}
+    meta_ = head.get("metadata") or {}
+    for key_ in ("start", "end"):              # start / end metabolites (ids or names) for the main line
+        val_ = meta_.get(key_)
+        if isinstance(val_, str):
+            val_ = [t.strip() for t in val_.split(";") if t.strip()]
+        if val_:
+            raw[key_] = [str(x) for x in val_]
     return pathway_from_dict(raw), {"primary": primary, "coords": coords}

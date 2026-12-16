@@ -52,13 +52,28 @@ option or code section where it can be changed.
    glycolysis (D-glucose → pyruvate), or your own `--main-path A,B,C`. It is drawn as one straight
    line in the flow direction (`--orientation TB` top→bottom, or `LR`). Between two backbone nodes
    the shortest route is preferred over detours: aldolase F16BP → GAP, not via DHAP.
-3. **Reversible reactions follow the overall flow.** Their drawing direction is chosen so that the
+3. **Start and end metabolites.** Given with `--start` / `--end` (several: repeat the option or
+   separate with `;`), in the SBML model notes as `start: …` and `end: …` paragraphs
+   (also `start_ids:`, `start_metabolites:` and the same for `end`; several separated by `;`,
+   because names can contain commas), or in an Escher file's `metadata` as `"start": [...]` and
+   `"end": [...]`. They are matched by id, SBML id, name or ChEBI. `--main-path` wins
+   over them, and the command-line options win over the notes. In each connected part:
+   - one start and one end: the main line runs from the start to the end and stops there. Between
+     them it follows a known pathway if one fits (glycolysis via 1,3-bisphosphoglycerate),
+     otherwise the longest route, so every main step is on the line and shortcuts sit beside it;
+   - several: the start–end pair that is furthest apart (most steps along the reaction
+     directions; reversible reactions count both ways) becomes the main line. The other starts
+     become branches that flow into the main line, the other ends become branches that flow out
+     of it;
+   - only starts: from a start to the furthest compound it leads to; only ends: from the furthest
+     compound that leads to an end.
+4. **Reversible reactions follow the overall flow.** Their drawing direction is chosen so that the
    whole chain points the same way, including BRENDA files with mixed directions.
-4. **Long main lines fold** into serpentine columns: above `--fold` metabolites, or automatically
+5. **Long main lines fold** into serpentine columns: above `--fold` metabolites, or automatically
    above 12. The U-turn gap is only as wide as labels and cofactors need.
-5. **A cycle on the main line** is entered and left at the right places: the backbone continues below
+6. **A cycle on the main line** is entered and left at the right places: the backbone continues below
    it. A loop that enters and leaves through the same metabolite hangs beside the line.
-6. **Inside circles:**
+7. **Inside circles:**
    - Parallel reactions for the same step (isoenzymes, NAD/NADP variants) form a small stack
      inside the circle.
    - A shortcut between two non-neighbouring members (e.g. isocitrate lyase, the glyoxylate
@@ -90,7 +105,10 @@ and a bent main line costs more than a bent branch.
    Then simulated annealing (fixed seed) runs where crossings remain.
 4. **Straight metabolite → reaction → metabolite.** A reaction with one main substrate and one main
    product sits exactly midway between them on a straight line. Metabolites are moved to allow
-   this; only if that fails does the reaction move to the best nearby grid point.
+   this; only if that fails does the reaction move to the best nearby grid point. At the very end,
+   any 1:1 reaction still sitting beside its line (left over from an earlier bypass or side offset
+   whose reason has moved away) goes back onto the line if nothing gets worse. Parallel reactions
+   for one step and real bypasses stay beside the line.
 5. **Alignment.** Metabolites with nearly the same x (or y), within 0.3 × spacing, are put on one
    line. Alignment matters more than equal edge lengths. Main line, circles and pins are the
    anchors.
@@ -132,9 +150,18 @@ and a bent main line costs more than a bent branch.
 3. **Equal steps.** A metabolite between two linked neighbours on one straight line moves halfway
    between them, staying on the grid and taking its branch with it. This only happens if it makes
    the spacing more even overall and adds no crossing, line through a node or node contact.
-4. **Automatic enlarging.** If more than 8 % of a part's labels had to move away from their node
+4. **Pull in.** A metabolite with two or more partners that ended up far from them (the map grew
+   around it) moves to a free grid point near the centre of its partners. Its lines must get clearly
+   shorter (≥ 0.75 × spacing), it may not lose a straight (horizontal/vertical) or 45° line, and
+   nothing may get worse: no crossing, line through a node, touching nodes or reactions bunched
+   together.
+5. **Squares.** Four metabolites in a loop (two routes from a to c, e.g. 2-hydroxymuconate
+   semialdehyde → 2-oxopent-4-enoate directly, or via 2-hydroxy-2,4-hexadienedioate and
+   2-oxo-3-hexenedioate) whose other two members have no further partners are drawn as a rectangle
+   beside the straight a – b line, instead of a long triangle.
+6. **Automatic enlarging.** If more than 8 % of a part's labels had to move away from their node
    (leader lines), that part gets 25 % more room (at most twice).
-5. **Density.** `--density` scales all distances (> 1 = tighter); node and font sizes stay the same.
+7. **Density.** `--density` scales all distances (> 1 = tighter); node and font sizes stay the same.
 
 ## G. Placement of separate parts
 

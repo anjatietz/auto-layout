@@ -48,6 +48,12 @@ def add_layout_options(ap: argparse.ArgumentParser):
                          '"glc__D > pyr" or "D-glucose > pyruvate". Missing steps are filled in along the '
                          'network. Default: known pathways (glycolysis), else the longest chain. "off" = '
                          'always the longest chain')
+    ap.add_argument("--start", action="append", default=[],
+                    help='start metabolite(s) of the pathway (id or name; several: repeat the option or '
+                         'separate with ";"). Overrides "start:" in the SBML model notes')
+    ap.add_argument("--end", action="append", default=[],
+                    help='end metabolite(s) of the pathway (id or name; several: repeat or separate with ";"). '
+                         'Overrides "end:" in the SBML model notes')
     ap.add_argument("--fold", type=int, default=0, help="max metabolites per straight run before folding (0 = auto)")
     ap.add_argument("--labels", choices=["name", "id"], default="name", help="metabolite labels: names or ids")
     ap.add_argument("--hub-degree", type=int, default=4, help="metabolites in >= N reactions may become clones")
@@ -73,6 +79,8 @@ def params_from_args(a) -> Params:
                spacing=a.spacing, reaction_labels=not a.no_reaction_labels, fold=a.fold,
                modifiers=a.modifiers and not a.no_modifiers, pseudo=a.pseudo,
                main_path=[x.strip() for x in re.split(r"[>;]", a.main_path) if x.strip()],
+               starts=[x.strip() for v in a.start for x in v.split(";") if x.strip()],
+               ends=[x.strip() for v in a.end for x in v.split(";") if x.strip()],
                label_mode=a.labels, hub_degree=a.hub_degree, cycles=a.cycles,
                density=a.density, grid=a.grid, notation=a.notation, box_max=a.box_max, box_lines=a.box_lines)
 

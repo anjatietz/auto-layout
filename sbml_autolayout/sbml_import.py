@@ -102,6 +102,7 @@ class ImportReport:
         return "\n".join(lines)
 
 
+END_NOTE = re.compile(r"\s*(start|end)(?:[_ ](?:metabolites?|compounds?|species|ids?))?\s*:\s*(.+?)\s*$", re.I)
 MAIN_NOTE = re.compile(r"main[_ ]metabolites?\s*:\s*([^|\n<]+)", re.I)
 
 
@@ -177,6 +178,7 @@ def import_sbml(paths: list[str], subsystems: list[str] | None = None, keep_exch
     signatures: dict[tuple, str] = {}
     sig_file: dict[str, str] = {}
     names = []
+    ends_: dict[str, list] = {"start": [], "end": []}
     filt = [s.lower() for s in subsystems or []]
 
     for path in paths:
@@ -187,6 +189,15 @@ def import_sbml(paths: list[str], subsystems: list[str] | None = None, keep_exch
         if model is None:
             raise ValueError(f"{path}: no <model> element - not an SBML model?")
         names.append(model.get("name") or model.get("id") or os.path.basename(path))
+        # start / end metabolites of the pathway in the model notes ("start: L-tyrosine",
+        # "end: (S)-reticuline"; several separated by ";"), used for the main line
+        nel_ = _kid(model, "notes")
+        for el_ in (nel_.iter() if nel_ is not None else ()):
+            for line_ in (el_.text or "").splitlines():
+                mm_ = END_NOTE.match(line_)
+                if mm_:
+                    ends_[mm_.group(1).lower()].extend(t.strip() for t in re.split(r"[;|]", mm_.group(2))
+                                                       if t.strip())
 
         comp = {}
         for c in _kids(_kid(model, "listOfCompartments"), "compartment"):
@@ -381,4 +392,8 @@ def import_sbml(paths: list[str], subsystems: list[str] | None = None, keep_exch
         "reactions": rxns,
         "source": {"files": rep.files, "subsystems": filt},
     }
+    if ends_["start"]:
+        raw["start"] = ends_["start"]
+    if ends_["end"]:
+        raw["end"] = ends_["end"]
     return pathway_from_dict(raw), rep

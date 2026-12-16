@@ -157,6 +157,10 @@ class Params:
     pseudo_min_partners: int = 8     # a reaction with this many main partners counts as pseudo-reaction
     base_spacing: float = 0.0        # spacing before automatic enlarging (set internally)
     main_path: list = field(default_factory=list)  # ids/names of the main line; [] = canonical table; ["off"]
+    starts: list = field(default_factory=list)     # start metabolite(s) (ids/names); [] = from the file notes
+    ends: list = field(default_factory=list)       # end metabolite(s) (ids/names); [] = from the file notes
+    end_fixed: bool = False                         # (internal) the main line stops at the given end
+    from_start_end: bool = False                    # (internal) main_path is a start -> end pair
     auto_fold: int = 12              # auto: fold backbones longer than this into serpentine columns
     fold_gap: float = 0.0            # distance between folded columns (x spacing; 0 = as wide as labels need)
     parallel_step: float = 30.0      # spacing of parallel reactions stacked inside a circle (px)
@@ -603,6 +607,120 @@ def add_regulators(pw: Pathway, roles: dict[str, Roles]):
             roles[rid] = Roles(ro.main_sub, [reg] if reg else [], ro.side_sub, [EMPTY])
 
 
+def resolve_mets(pw: Pathway, specs: list, allowed: set) -> list[str]:
+    """start/end names or ids -> metabolite ids (main compounds only), in the order given. A name may
+    contain commas (7,8-dihydroneopterin), so a list separated by commas is only split up when the
+    whole text matches nothing."""
+    def find_(t: str) -> list[str]:
+        t0 = t.strip()
+        key = norm_name(t0)
+        tl = t0.lower().removeprefix("chebi:")
+        hits = [mid for mid in sorted(allowed) if mid in pw.metabolites and (
+            mid.lower() == t0.lower() or pw.metabolites[mid].sbml_id.lower() == t0.lower()
+            or pw.metabolites[mid].base.lower() == t0.lower()
+            or norm_name(pw.metabolites[mid].name) == key or tl in pw.metabolites[mid].chebi)]
+        return hits
+    out: list[str] = []
+    for t in specs:
+        hits = find_(t)
+        if not hits and "," in t:
+            hits = [h for part in t.split(",") for h in find_(part)]
+        for h in hits:
+            if h not in out:
+                out.append(h)
+    return out
+
+
+def start_end_paths(pw: Pathway, roles: dict[str, Roles], starts: list[str], ends: list[str]):
+    """Main line from given start/end metabolites, for each connected part of the network.
+
+    One start and one end: the line runs from the start to the end. Several: the pair that is
+    furthest apart (most steps along the reaction directions, reversible reactions both ways) is the
+    main line; the other starts and ends become branches, oriented so that they flow into the main
+    line (starts) or out of it (ends). Only starts: from a start to the furthest compound it leads
+    to. Only ends: from the furthest compound leading to an end.
+    Returns ([(start, end), ...] one per part, [paths of the other starts/ends])."""
+    Dg = nx.DiGraph()
+    for rid in sorted(roles):
+        ro = roles[rid]
+        for s_ in ro.main_sub:
+            for p_ in ro.main_prod:
+                if s_ != p_:
+                    Dg.add_edge(s_, p_)
+                    if pw.reactions[rid].reversible:
+                        Dg.add_edge(p_, s_)
+    pairs: list[tuple[str, str]] = []
+    extra: list[list[str]] = []
+    for comp in sorted((sorted(c) for c in nx.weakly_connected_components(Dg)), key=lambda c: c[0]):
+        cs = set(comp)
+        S = [x for x in starts if x in cs]
+        E = [x for x in ends if x in cs]
+        if not S and not E:
+            continue
+        best = None                        # (steps, -order, start, end)
+        for i_, s_ in enumerate(S or [None]):
+            if s_ is not None:
+                dist_s = nx.single_source_shortest_path_length(Dg, s_)
+                targets = E or [t for t in dist_s if t != s_]
+                for j_, e_ in enumerate(targets):
+                    if e_ in dist_s and e_ != s_:
+                        key = (dist_s[e_], -i_, -j_ if E else 0, s_, e_)
+                        if best is None or key[:3] > best[:3]:
+                            best = key
+            else:
+                for j_, e_ in enumerate(E):
+                    dist_e = nx.single_source_shortest_path_length(Dg.reverse(copy=False), e_)
+                    for s2 in sorted(dist_e):
+                        if s2 != e_:
+                            key = (dist_e[s2], 0, -j_, s2, e_)
+                            if best is None or key[:3] > best[:3] or (key[:3] == best[:3] and s2 < best[3]):
+                                best = key
+        if best is None:                    # no route along the reaction directions: ignore directions
+            U = Dg.to_undirected()
+            for s_ in S or E:
+                for e_ in E or S:
+                    if s_ != e_ and nx.has_path(U, s_, e_):
+                        key = (nx.shortest_path_length(U, s_, e_), 0, 0, s_, e_)
+                        if best is None or key[:3] > best[:3]:
+                            best = key
+        if best is None:
+            continue
+        s_, e_ = best[3], best[4]
+        pairs.append((s_, e_))
+        main_ = set(nx.shortest_path(Dg, s_, e_)) if nx.has_path(Dg, s_, e_) else {s_, e_}
+        for x in S:                          # other starts: shortest route into the main line
+            if x in main_:
+                continue
+            d_ = nx.single_source_shortest_path(Dg, x)
+            hit = sorted((len(d_[m]), m) for m in main_ if m in d_)
+            if hit:
+                extra.append(d_[hit[0][1]])
+        for x in E:                          # other ends: shortest route out of the main line
+            if x in main_:
+                continue
+            d_ = nx.single_source_shortest_path(Dg.reverse(copy=False), x)
+            hit = sorted((len(d_[m]), m) for m in main_ if m in d_)
+            if hit:
+                extra.append(list(reversed(d_[hit[0][1]])))
+    return pairs, extra
+
+
+def orientation_along(roles: dict[str, Roles], pw: Pathway, path: list[str]) -> dict[str, int]:
+    """reversible reactions on a route a -> b -> c are drawn in that direction (+1 as written, -1
+    reversed)"""
+    out: dict[str, int] = {}
+    for a_, b_ in zip(path, path[1:]):
+        for rid in sorted(roles):
+            if not pw.reactions[rid].reversible:
+                continue
+            ro = roles[rid]
+            if a_ in ro.main_sub and b_ in ro.main_prod:
+                out.setdefault(rid, 1)
+            elif a_ in ro.main_prod and b_ in ro.main_sub:
+                out.setdefault(rid, -1)
+    return out
+
+
 def compute_layout(pw: Pathway, P: Params | None = None, previous: Previous | None = None) -> Layout:
     """Classify, orient, split into connected components, lay out each one, pack them, finalize."""
     P = P or Params()
@@ -637,7 +755,25 @@ def compute_layout(pw: Pathway, P: Params | None = None, previous: Previous | No
             rest = replace(pw, reactions={k: v for k, v in pw.reactions.items() if k not in pseudo})
             roles = classify(rest, P.hub_degree, P.hub_ratio)    # degrees without the pseudo-reaction
     forced = canonical_orientation(pw, roles) if P.cycles == "known" else {}
-    if P.main_path != ["off"]:
+    # start / end metabolites (--start/--end, or "start:"/"end:" in the file notes): the main line of
+    # each part runs from a start to an end; --main-path wins over them
+    se_pairs: dict[str, list] = {}           # start -> [start, end, end given]
+    if not P.main_path:
+        main_c = {m for ro in roles.values() for m in ro.main_sub + ro.main_prod}
+        st_ = resolve_mets(pw, list(P.starts or pw.raw.get("start", [])), main_c)
+        en_ = resolve_mets(pw, list(P.ends or pw.raw.get("end", [])), main_c)
+        if st_ or en_:
+            pairs_, extra_ = start_end_paths(pw, roles, st_, en_)
+            for s_, e_ in pairs_:
+                se_pairs[s_] = [s_, e_]
+                for rid, d in path_orientation(pw, roles, [s_, e_]).items():
+                    forced.setdefault(rid, d)
+            for pth in extra_:
+                for rid, d in orientation_along(roles, pw, pth).items():
+                    forced.setdefault(rid, d)
+            for s_ in se_pairs:
+                se_pairs[s_].append(se_pairs[s_][1] in en_)   # the line stops at a given end
+    if P.main_path != ["off"] and not se_pairs:
         for rid, d in path_orientation(pw, roles, P.main_path or None).items():
             forced.setdefault(rid, d)
     flipped = orient_reversible(pw, roles, forced)
@@ -688,10 +824,13 @@ def compute_layout(pw: Pathway, P: Params | None = None, previous: Previous | No
                          metabolites={m: pw.metabolites[m] for m in sorted(mets)})
         sub_roles = lambda: {r: Roles(list(roles[r].main_sub), list(roles[r].main_prod),
                                       list(roles[r].side_sub), list(roles[r].side_prod)) for r in rids}
-        Lc = _layout_component(sub_pw, P, prev, sub_roles(), flipped & set(rids), foreign, drains)
+        Pc = P
+        for s_, spec_ in se_pairs.items():
+            if s_ in here:                  # this part has its own start -> end main line
+                Pc = replace(P, main_path=spec_[:2], end_fixed=bool(spec_[2]), from_start_end=True)
+        Lc = _layout_component(sub_pw, Pc, prev, sub_roles(), flipped & set(rids), foreign, drains)
         pinned = bool(pinned_ids & (set(Lc.met_pos) | set(Lc.rxn_pos)))
         # too dense (many labels had to move away from their node): give it more room
-        Pc = P
         for _ in range(2):
             leaders = sum(lb.leader for lb in Lc.labels.values())
             if pinned or not Lc.labels or leaders <= 0.08 * max(1.0, P_meta.density) * len(Lc.labels):
@@ -1033,6 +1172,17 @@ def _layout_component(pw: Pathway, P: Params, prev: Previous, roles: dict[str, R
     L.meta["main_path"] = None
     if H.number_of_nodes() and P.main_path != ["off"]:
         found = find_main_path(H, sup, pw.metabolites, P.main_path or None)
+        if found and P.from_start_end and len(P.main_path) == 2:
+            # start -> end: the known pathway between them if there is one, otherwise the longest
+            # route, so all main steps are on the line and shortcuts are drawn beside it
+            a_h, b_h = sup.get(P.main_path[0]), sup.get(P.main_path[1])
+            canon = find_main_path(H, sup, pw.metabolites, None)    # a known pathway (glycolysis)
+            if canon and a_h in canon[1] and b_h in canon[1] and canon[1].index(a_h) < canon[1].index(b_h):
+                found = (canon[0], canon[1][canon[1].index(a_h):canon[1].index(b_h) + 1])
+            elif a_h in H and b_h in H and a_h != b_h and nx.has_path(H, a_h, b_h):
+                keep_h = (nx.descendants(H, a_h) & (nx.ancestors(H, b_h) | {b_h})) | {a_h}
+                sub_h: nx.DiGraph = nx.DiGraph(H.subgraph(keep_h))
+                found = (found[0], [str(x) for x in nx.dag_longest_path(sub_h)])
         if found:
             name_, chain = found
             # same compound just before the start in another compartment (e.g. glc__D_e -> glc__D)
@@ -1049,7 +1199,7 @@ def _layout_component(pw: Pathway, P: Params, prev: Previous, roles: dict[str, R
                     continue
                 opts = [best_tail[v] for v in H.successors(n_) if v not in used_ and v in best_tail]
                 best_tail[n_] = [n_] + (max(opts, key=lambda t: (len(t), t)) if opts else [])
-            tail = best_tail.get(chain[-1], [chain[-1]])[1:]
+            tail = [] if P.end_fixed else best_tail.get(chain[-1], [chain[-1]])[1:]
             path = chain + tail
             L.meta["main_path"] = name_
 
@@ -2407,6 +2557,169 @@ def _layout_component(pw: Pathway, P: Params, prev: Previous, roles: dict[str, R
                     pos.update(sn_[0]); rpos.update(sn_[1]); raxis.update(sn_[2])
             if not changed_eq:
                 break
+
+    # ---------------------------------------------------------------- pull in
+    # a metabolite with two or more partners that ended up far from them (the layout grew around it)
+    # moves to a free grid point near the centre of its partners, when its lines get clearly shorter
+    # and nothing gets worse: no new crossing, no line through a node, no touching nodes
+    if not pin_met and not pin_rxn and len(pos) > 3:
+        gp_ = g if g > 0 else D / 2
+        partners_: dict[str, list] = {}
+        for rid_ in rpos:
+            ro_ = roles[rid_]
+            for s_ in ro_.main_sub:
+                for p_ in ro_.main_prod:
+                    if s_ in pos and p_ in pos and s_ != p_:
+                        partners_.setdefault(s_, []).append(p_)
+                        partners_.setdefault(p_, []).append(s_)
+
+        def pull_cost(m_, q_):
+            c_ = 0.0
+            for o_ in partners_[m_]:
+                v_ = sub(pos[o_], q_)
+                c_ += dist(pos[o_], q_) + (0.25 * P.base_spacing if abs(v_[0]) > 0.5 and abs(v_[1]) > 0.5 else 0.0)
+            return c_
+        def crowded_rr() -> int:              # reaction nodes (with their cofactors) too close together
+            rl_ = sorted(rpos.values())
+            return sum(1 for i_, a2 in enumerate(rl_) for b2 in rl_[i_ + 1:]
+                       if dist(a2, b2) < 0.55 * P.base_spacing)
+        for _ in range(2):
+            moved_any = False
+            for m_ in sorted(partners_):
+                if len(set(partners_[m_])) < 2 or m_ in L.ring_met or m_ in inside_mets or \
+                        ctx.get(m_) in ("ring", "anchor", "regulon", "ladder") or \
+                        (rigid_line and ctx.get(m_) == "backbone"):
+                    continue
+                if any(len(partners_.get(o_, [])) <= 1 and o_ != m_ and m_ in partners_.get(o_, [])
+                       for o_ in partners_[m_]):
+                    continue                    # carries a leaf branch: the search placed it
+                pts_ = [pos[o_] for o_ in set(partners_[m_])]
+                c_ = mean(pts_)
+                c_ = (round(c_[0] / gp_) * gp_, round(c_[1] / gp_) * gp_)
+                cands_ = {(c_[0] + i_ * gp_, c_[1] + j_ * gp_) for i_ in range(-3, 4) for j_ in range(-3, 4)}
+                cands_ |= {(a2[0], b2[1]) for a2 in pts_ for b2 in pts_}
+                def n_regular(q_):              # (straight lines, straight or 45 degree lines)
+                    ax_n, reg_n = 0, 0
+                    for o_ in set(partners_[m_]):
+                        v_ = sub(pos[o_], q_)
+                        if abs(v_[0]) < 0.5 or abs(v_[1]) < 0.5:
+                            ax_n += 1
+                            reg_n += 1
+                        elif abs(abs(v_[0]) - abs(v_[1])) < 0.5:
+                            reg_n += 1
+                    return ax_n, reg_n
+                reg0 = n_regular(pos[m_])
+                cost0 = pull_cost(m_, pos[m_])
+                best_ = sorted((pull_cost(m_, q_), q_) for q_ in cands_ if pull_cost(m_, q_) < cost0 - 0.75 * P.base_spacing and all(x_ >= y_ for x_, y_ in zip(n_regular(q_), reg0)))
+                for cq_, q_ in best_[:12]:
+                    sn_ = (dict(pos), dict(rpos), dict(raxis))
+                    before_, crowd0 = bad_total(), crowded_rr()
+                    pos[m_] = q_
+                    recentre()
+                    if clear_all({m_}) and bad_total() <= before_ and crowded_rr() <= crowd0:
+                        moved_any = True
+                        break
+                    pos.update(sn_[0]); rpos.update(sn_[1]); raxis.update(sn_[2])
+            if not moved_any:
+                break
+
+    # ---------------------------------------------------------------- squares
+    # four metabolites in a loop (a -> b, b -> c, c -> d, d -> a; two routes from a to c) where a - b
+    # is a straight line and c, d have no other partners: c and d go beside b and a, so the loop
+    # becomes a rectangle instead of a long triangle
+    if not pin_met and not pin_rxn and len(pos) > 3:
+        gq_ = g if g > 0 else D / 2
+        nb4: dict[str, set] = {}
+        for rid_ in rpos:
+            ro_ = roles[rid_]
+            if len(ro_.main_sub) == 1 and len(ro_.main_prod) == 1:
+                s_, p_ = ro_.main_sub[0], ro_.main_prod[0]
+                if s_ in pos and p_ in pos and s_ != p_:
+                    nb4.setdefault(s_, set()).add(p_)
+                    nb4.setdefault(p_, set()).add(s_)
+
+        def free4(x_):
+            return (x_ not in L.ring_met and x_ not in inside_mets and
+                    ctx.get(x_) not in ("ring", "anchor", "regulon", "ladder") and
+                    not (rigid_line and ctx.get(x_) == "backbone"))
+        done4: set = set()
+        for sqa in sorted(nb4):
+            for sqb in sorted(nb4[sqa]):
+                va_ = sub(pos[sqb], pos[sqa])
+                if abs(va_[0]) > 0.5 and abs(va_[1]) > 0.5:
+                    continue                     # a - b must be straight
+                for sqc in sorted(nb4[sqb] - {sqa}):
+                    for sqd in sorted((nb4[sqc] & nb4[sqa]) - {sqb, sqc}):
+                        key4 = frozenset((sqa, sqb, sqc, sqd))
+                        if key4 in done4 or not free4(sqc) or not free4(sqd) or \
+                                nb4[sqc] != {sqb, sqd} or nb4[sqd] != {sqa, sqc}:
+                            continue
+                        done4.add(key4)
+                        L_ab = dist(pos[sqa], pos[sqb])
+                        nrm4 = (-va_[1] / L_ab, va_[0] / L_ab)
+
+                        def len4():
+                            return (dist(pos[sqb], pos[sqc]) + dist(pos[sqc], pos[sqd]) + dist(pos[sqd], pos[sqa]))
+                        best4 = None
+                        for sqs in (1, -1):
+                            for sqk in (2, 3, 4):
+                                sqo = mul(nrm4, sqs * sqk * gq_)
+                                if dist(sqo, (0.0, 0.0)) < 0.9 * P.base_spacing:
+                                    continue
+                                sqn = (dict(pos), dict(rpos), dict(raxis))
+                                sq_bad0, sq_len0 = bad_total(), len4()
+                                pos[sqd], pos[sqc] = add(pos[sqa], sqo), add(pos[sqb], sqo)
+                                recentre()
+                                if clear_all({sqc, sqd}) and bad_total() <= sq_bad0 and len4() < sq_len0 - 0.5 * P.base_spacing:
+                                    best4 = True
+                                    break
+                                pos.update(sqn[0]); rpos.update(sqn[1]); raxis.update(sqn[2])
+                            if best4:
+                                break
+
+    # ---------------------------------------------------------------- straight again
+    # a 1:1 reaction that sits beside the line between its two metabolites (moved there earlier, then
+    # its metabolites moved on) goes back onto the line when that costs nothing (no new crossing, line
+    # through a node or reaction on a line)
+    if not pin_met and not pin_rxn:
+        hs_ = (g if g > 0 else D / 2) / 2
+        cur_ = bad_total()
+        for rid in sorted(rpos):
+            ro = roles[rid]
+            if (rid in multi or rid in L.ring_rxn or rid in ring_side or rid in pin_rxn
+                    or len(ro.main_sub) != 1 or len(ro.main_prod) != 1):
+                continue
+            if any(o_ != rid and {*roles[o_].main_sub, *roles[o_].main_prod} == {*ro.main_sub, *ro.main_prod}
+                   for o_ in rpos):
+                continue                       # parallel reactions for one step stay side by side
+            if rid in mid_of and dot(mid_of[rid][2], mid_of[rid][2]) < 1e-6:
+                continue                       # already on its line
+            u, v = ro.main_sub[0], ro.main_prod[0]
+            if u not in pos or v not in pos or seg_point_dist(rpos[rid], pos[u], pos[v]) < 1.0:
+                continue
+            if any(o_ not in (u, v) and seg_point_dist(q, pos[u], pos[v]) < 0.3 * D for o_, q in pos.items()):
+                continue                       # a real bypass: stays beside the line
+            mid = lerp(pos[u], pos[v], 0.5)
+            cand = (round(mid[0] / hs_) * hs_, round(mid[1] / hs_) * hs_)
+            if seg_point_dist(cand, pos[u], pos[v]) > 1.0:
+                cand = mid
+            if any(dist(cand, q) < 0.35 * D for q in pos.values()) or \
+                    any(dist(cand, q) < 0.3 * D for o_, q in rpos.items() if o_ != rid):
+                continue
+            old_ = (rpos[rid], raxis[rid], mid_of.get(rid))
+            old_bp = bypass_of.pop(rid, None)       # the skipped metabolite has moved away
+            rpos[rid] = cand
+            raxis[rid] = unit(sub(pos[v], pos[u]))
+            nb_ = bad_total()
+            if nb_ <= cur_:
+                cur_ = nb_
+                mid_of[rid] = (u, v, (0.0, 0.0))
+            else:
+                rpos[rid], raxis[rid] = old_[0], old_[1]
+                if old_[2] is not None:
+                    mid_of[rid] = old_[2]
+                if old_bp is not None:
+                    bypass_of[rid] = old_bp
 
     # ---------------------------------------------------------------- redox ladders
     # a chain of 2:2 reactions where neighbours hand a redox pair on (photosynthetic electron
