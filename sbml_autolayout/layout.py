@@ -705,6 +705,46 @@ def start_end_paths(pw: Pathway, roles: dict[str, Roles], starts: list[str], end
     return pairs, extra
 
 
+def flow_orientation(pw: Pathway, roles: dict[str, Roles], starts: list[str], ends: list[str]) -> dict[str, int]:
+    """+1 / -1 for reversible reactions so that the drawing flows from the starts towards the ends.
+
+    Each main compound gets a position along the flow: steps from the nearest start minus steps to
+    the nearest end (main compounds only, either direction). A reaction points from its side with
+    the lower position to its side with the higher one; the furthest compound on each side counts,
+    so a by-product next to the start (glucose 1-phosphate from cellulose) does not turn a later
+    step around. Where both sides are level the reaction keeps the direction it is written in."""
+    U = nx.Graph()
+    for rid in sorted(roles):
+        ro = roles[rid]
+        for a_ in ro.main_sub:
+            for b_ in ro.main_prod:
+                if a_ != b_:
+                    U.add_edge(a_, b_)
+    st_u = [x for x in starts if x in U]
+    en_u = [x for x in ends if x in U]
+    if not st_u and not en_u:
+        return {}
+    d_st = nx.multi_source_dijkstra_path_length(U, st_u) if st_u else {}
+    d_en = nx.multi_source_dijkstra_path_length(U, en_u) if en_u else {}
+
+    def place(m):
+        if m not in d_st and m not in d_en:
+            return None
+        return d_st.get(m, 0) - d_en.get(m, 0)
+    out: dict[str, int] = {}
+    for rid in sorted(roles):
+        if not pw.reactions[rid].reversible:
+            continue
+        ro = roles[rid]
+        ps = [v for v in (place(m) for m in ro.main_sub) if v is not None]
+        pp = [v for v in (place(m) for m in ro.main_prod) if v is not None]
+        if not ps or not pp:
+            continue
+        diff = max(pp) - max(ps)
+        out[rid] = -1 if diff < -1e-9 else 1
+    return out
+
+
 def orientation_along(roles: dict[str, Roles], pw: Pathway, path: list[str]) -> dict[str, int]:
     """reversible reactions on a route a -> b -> c are drawn in that direction (+1 as written, -1
     reversed)"""
@@ -758,12 +798,17 @@ def compute_layout(pw: Pathway, P: Params | None = None, previous: Previous | No
     # start / end metabolites (--start/--end, or "start:"/"end:" in the file notes): the main line of
     # each part runs from a start to an end; --main-path wins over them
     se_pairs: dict[str, list] = {}           # start -> [start, end, end given]
+    st_: list[str] = []
     if not P.main_path:
         main_c = {m for ro in roles.values() for m in ro.main_sub + ro.main_prod}
         st_ = resolve_mets(pw, list(P.starts or pw.raw.get("start", [])), main_c)
         en_ = resolve_mets(pw, list(P.ends or pw.raw.get("end", [])), main_c)
         if st_ or en_:
             pairs_, extra_ = start_end_paths(pw, roles, st_, en_)
+            # everything flows away from the starts (towards the ends): each reversible reaction is
+            # drawn from its side nearer to a start to its side further away
+            for rid, d in flow_orientation(pw, roles, st_, en_).items():
+                forced.setdefault(rid, d)
             for s_, e_ in pairs_:
                 se_pairs[s_] = [s_, e_]
                 for rid, d in path_orientation(pw, roles, [s_, e_]).items():
@@ -827,7 +872,8 @@ def compute_layout(pw: Pathway, P: Params | None = None, previous: Previous | No
         Pc = P
         for s_, spec_ in se_pairs.items():
             if s_ in here:                  # this part has its own start -> end main line
-                Pc = replace(P, main_path=spec_[:2], end_fixed=bool(spec_[2]), from_start_end=True)
+                Pc = replace(P, main_path=spec_[:2], end_fixed=bool(spec_[2]), from_start_end=True,
+                             starts=[x for x in st_ if x in here])
         Lc = _layout_component(sub_pw, Pc, prev, sub_roles(), flipped & set(rids), foreign, drains)
         pinned = bool(pinned_ids & (set(Lc.met_pos) | set(Lc.rxn_pos)))
         # too dense (many labels had to move away from their node): give it more room
@@ -1181,8 +1227,19 @@ def _layout_component(pw: Pathway, P: Params, prev: Previous, roles: dict[str, R
                 found = (canon[0], canon[1][canon[1].index(a_h):canon[1].index(b_h) + 1])
             elif a_h in H and b_h in H and a_h != b_h and nx.has_path(H, a_h, b_h):
                 keep_h = (nx.descendants(H, a_h) & (nx.ancestors(H, b_h) | {b_h})) | {a_h}
-                sub_h: nx.DiGraph = nx.DiGraph(H.subgraph(keep_h))
-                found = (found[0], [str(x) for x in nx.dag_longest_path(sub_h)])
+                # longest route a -> b, ties broken by name (a set has no fixed order)
+                best_to: dict[str, tuple] = {str(a_h): (0, [str(a_h)])}
+                for n_h in nx.lexicographical_topological_sort(H.subgraph(keep_h), key=str):
+                    n_h = str(n_h)
+                    if n_h not in best_to:
+                        continue
+                    for v_h in sorted(str(v) for v in H.successors(n_h) if v in keep_h):
+                        cand_h = (best_to[n_h][0] + 1, best_to[n_h][1] + [v_h])
+                        old_h = best_to.get(v_h)
+                        if old_h is None or cand_h[0] > old_h[0] or (cand_h[0] == old_h[0] and cand_h[1] < old_h[1]):
+                            best_to[v_h] = cand_h
+                if str(b_h) in best_to:
+                    found = (found[0], best_to[str(b_h)][1])
         if found:
             name_, chain = found
             # same compound just before the start in another compartment (e.g. glc__D_e -> glc__D)
@@ -2676,6 +2733,67 @@ def _layout_component(pw: Pathway, P: Params, prev: Previous, roles: dict[str, R
                                 pos.update(sqn[0]); rpos.update(sqn[1]); raxis.update(sqn[2])
                             if best4:
                                 break
+
+    # ---------------------------------------------------------------- starts on top
+    # with start metabolites given, nothing is drawn before them (above them, or left of them with
+    # --orientation LR): a branch that ended up above the start row is mirrored to below it, or
+    # moved down row by row, keeping its shape (or turned round sideways): the spot with the fewest
+    # new problems, then the shortest lines, then what hangs from it pointing away from the start
+    starts_here = [m for m in (P.starts if P.from_start_end else []) if m in pos]
+    if starts_here and not pin_met and not pin_rxn:
+        gs_ = g if g > 0 else D / 2
+        top_ = min(dot(pos[m], F) for m in starts_here)
+        for _ in range(len(pos)):
+            above = sorted((m for m in pos if dot(pos[m], F) < top_ - 1.0 and m not in starts_here),
+                           key=lambda m: (dot(pos[m], F), m))
+            if not above:
+                break
+            m_ = above[0]
+            group_ = [m_] + [c for c in subtree(m_) if c != m_]
+            group_ += [c for c in above if c not in group_ and parent.get(c) in group_]
+            if any(c in pin_met or c in L.ring_met for c in group_):
+                break
+            low_ = min(dot(pos[c], F) for c in group_)
+            S_ = (F[1], -F[0])
+            root_ = pos[m_]
+            # the branch as it is, and turned the other way round sideways (so what hangs from it can
+            # point away from the start instead of back across it)
+            shapes_ = [dict((c, pos[c]) for c in group_),
+                       dict((c, sub(pos[c], mul(S_, 2 * dot(sub(pos[c], root_), S_)))) for c in group_)]
+            cands_s = []
+            for shp_ in shapes_:
+                for side_k in (0, 2, -2, 4, -4, 6, -6):
+                    lat_ = mul(S_, side_k * gs_)
+                    cands_s.append({c: add(add(shp_[c], mul(F, 2 * (top_ - dot(shp_[c], F)))), lat_) for c in group_})
+                    for k_ in range(0, 8):
+                        shift_ = (top_ - low_) + k_ * gs_
+                        cands_s.append({c: add(add(shp_[c], mul(F, shift_)), lat_) for c in group_})
+            inc_r = sorted({r_ for c in group_ for r_ in incident.get(c, []) if r_ in rpos})
+            st0_ = pos[starts_here[0]]
+
+            def place_key(bad_):
+                len_ = sum(dist(rpos[r_], pos[x_]) for r_ in inc_r
+                           for x_ in roles[r_].main_sub + roles[r_].main_prod if x_ in pos)
+                out_ = sum(dist(pos[c], st0_) - dist(pos[m_], st0_) for c in group_ if c != m_)
+                return (bad_, round(len_ / (D / 2)), -round(out_ / (D / 2)))
+            before_ = bad_total()
+            best_c = None
+            for cand_ in cands_s:
+                sn_ = (dict(pos), dict(rpos), dict(raxis))
+                pos.update(cand_)
+                recentre()
+                if clear_all(set(group_)):
+                    b_ = bad_total()
+                    key_ = place_key(max(0, b_ - before_))
+                    if best_c is None or key_ < best_c[0]:
+                        best_c = (key_, cand_)
+                pos.update(sn_[0]); rpos.update(sn_[1]); raxis.update(sn_[2])
+            moved_ok = best_c is not None
+            if best_c is not None:
+                pos.update(best_c[1])
+                recentre()
+            if not moved_ok:
+                break
 
     # ---------------------------------------------------------------- straight again
     # a 1:1 reaction that sits beside the line between its two metabolites (moved there earlier, then

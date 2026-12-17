@@ -67,6 +67,17 @@ option or code section where it can be changed.
      of it;
    - only starts: from a start to the furthest compound it leads to; only ends: from the furthest
      compound that leads to an end.
+   Reversible reactions are drawn flowing from the starts to the ends: every main compound gets a
+   position (steps from the nearest start minus steps to the nearest end) and each reaction points
+   from its lower to its higher side, the furthest compound of each side counting. Level reactions
+   keep their written direction. So the start is on top (cellulose) and by-products such as
+   glucose 1-phosphate end up at the bottom, not in the middle of the main line.
+   Nothing is drawn above a start (left of it with `--orientation LR`): a branch that ended up
+   above the start row is mirrored below it or moved down, keeping its shape or turned round
+   sideways. Of all spots where nothing touches, the one with the fewest new crossings wins, then
+   the shortest lines, then the one where what hangs from the branch points away from the start
+   (cellopentaono-lactone → C1/C4-oxidized… runs outwards, not back across cellulose). This rule
+   may cost a crossing.
 4. **Reversible reactions follow the overall flow.** Their drawing direction is chosen so that the
    whole chain points the same way, including BRENDA files with mixed directions.
 5. **Long main lines fold** into serpentine columns: above `--fold` metabolites, or automatically
