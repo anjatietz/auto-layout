@@ -1229,7 +1229,8 @@ def _layout_component(pw: Pathway, P: Params, prev: Previous, roles: dict[str, R
                 keep_h = (nx.descendants(H, a_h) & (nx.ancestors(H, b_h) | {b_h})) | {a_h}
                 # longest route a -> b, ties broken by name (a set has no fixed order)
                 best_to: dict[str, tuple] = {str(a_h): (0, [str(a_h)])}
-                for n_h in nx.lexicographical_topological_sort(H.subgraph(keep_h), key=str):
+                sub_h: nx.DiGraph = nx.DiGraph(H.subgraph(keep_h))
+                for n_h in nx.lexicographical_topological_sort(sub_h, key=str):
                     n_h = str(n_h)
                     if n_h not in best_to:
                         continue
