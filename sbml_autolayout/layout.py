@@ -2631,9 +2631,9 @@ def _layout_component(pw: Pathway, P: Params, prev: Previous, roles: dict[str, R
                         partners_.setdefault(s_, []).append(p_)
                         partners_.setdefault(p_, []).append(s_)
 
-        def pull_cost(m_, q_):
+        def pull_cost(m_, q_, only=None):
             c_ = 0.0
-            for o_ in partners_[m_]:
+            for o_ in (only if only is not None else partners_[m_]):
                 v_ = sub(pos[o_], q_)
                 c_ += dist(pos[o_], q_) + (0.25 * P.base_spacing if abs(v_[0]) > 0.5 and abs(v_[1]) > 0.5 else 0.0)
             return c_
@@ -2641,24 +2641,40 @@ def _layout_component(pw: Pathway, P: Params, prev: Previous, roles: dict[str, R
             rl_ = sorted(rpos.values())
             return sum(1 for i_, a2 in enumerate(rl_) for b2 in rl_[i_ + 1:]
                        if dist(a2, b2) < 0.55 * P.base_spacing)
+        st_pull = [m for m in (P.starts if P.from_start_end else []) if m in pos]
+        top_pull = min(dot(pos[m], F) for m in st_pull) if st_pull else None
         for _ in range(2):
             moved_any = False
             for m_ in sorted(partners_):
-                if len(set(partners_[m_])) < 2 or m_ in L.ring_met or m_ in inside_mets or \
+                if m_ in L.ring_met or m_ in inside_mets or \
                         ctx.get(m_) in ("ring", "anchor", "regulon", "ladder") or \
                         (rigid_line and ctx.get(m_) == "backbone"):
                     continue
-                if any(len(partners_.get(o_, [])) <= 1 and o_ != m_ and m_ in partners_.get(o_, [])
-                       for o_ in partners_[m_]):
-                    continue                    # carries a leaf branch: the search placed it
-                pts_ = [pos[o_] for o_ in set(partners_[m_])]
+                # end products hanging only from m_ (C1/C4-oxidized... from the lactone) move with it
+                leaves_ = sorted({o_ for o_ in partners_[m_] if o_ != m_ and set(partners_.get(o_, [])) == {m_}
+                                  and o_ not in L.ring_met and ctx.get(o_) not in ("ring", "anchor", "regulon", "ladder")})
+                core_ = sorted(set(partners_[m_]) - set(leaves_))
+                if not core_ or (leaves_ and len(core_) < 1):
+                    continue
+                pts_ = [pos[o_] for o_ in core_]
                 c_ = mean(pts_)
                 c_ = (round(c_[0] / gp_) * gp_, round(c_[1] / gp_) * gp_)
                 cands_ = {(c_[0] + i_ * gp_, c_[1] + j_ * gp_) for i_ in range(-3, 4) for j_ in range(-3, 4)}
                 cands_ |= {(a2[0], b2[1]) for a2 in pts_ for b2 in pts_}
+                # level with a co-product of the same reaction (lactone beside cellopentaose)
+                for r2 in incident.get(m_, []):
+                    ro2 = roles[r2]
+                    for side2 in (ro2.main_sub, ro2.main_prod):
+                        if m_ in side2:
+                            for sib in side2:
+                                if sib != m_ and sib in pos:
+                                    for k2 in range(2, 9):
+                                        for sg2 in (1, -1):
+                                            cands_.add((pos[sib][0] + sg2 * k2 * gp_, pos[sib][1]))
+                                            cands_.add((pos[sib][0], pos[sib][1] + sg2 * k2 * gp_))
                 def n_regular(q_):              # (straight lines, straight or 45 degree lines)
                     ax_n, reg_n = 0, 0
-                    for o_ in set(partners_[m_]):
+                    for o_ in core_:
                         v_ = sub(pos[o_], q_)
                         if abs(v_[0]) < 0.5 or abs(v_[1]) < 0.5:
                             ax_n += 1
@@ -2667,14 +2683,54 @@ def _layout_component(pw: Pathway, P: Params, prev: Previous, roles: dict[str, R
                             reg_n += 1
                     return ax_n, reg_n
                 reg0 = n_regular(pos[m_])
-                cost0 = pull_cost(m_, pos[m_])
-                best_ = sorted((pull_cost(m_, q_), q_) for q_ in cands_ if pull_cost(m_, q_) < cost0 - 0.75 * P.base_spacing and all(x_ >= y_ for x_, y_ in zip(n_regular(q_), reg0)))
-                for cq_, q_ in best_[:12]:
+                cost0 = pull_cost(m_, pos[m_], core_)
+                if len(core_) < 2 and not leaves_:
+                    continue                    # a plain end product: the search placed it
+                grp_ = {m_, *leaves_}
+                others_ = [q2 for k2, q2 in pos.items() if k2 not in grp_]
+
+                # the end products keep their place relative to m_, or are mirrored to the other side
+                rel_ = {x_: sub(pos[x_], pos[m_]) for x_ in leaves_}
+                shapes_p = [rel_]
+                if leaves_:
+                    shapes_p += [{x_: (-v_[0], v_[1]) for x_, v_ in rel_.items()},
+                                 {x_: (v_[0], -v_[1]) for x_, v_ in rel_.items()},
+                                 {x_: (-v_[0], -v_[1]) for x_, v_ in rel_.items()}]
+                    if len(leaves_) == 1:          # or straight on / 45 degrees, at the normal distance
+                        x1_ = leaves_[0]
+                        for k1_ in sorted({max(2, round(P.base_spacing / gp_)), max(2, round(1.5 * P.base_spacing / gp_))}):
+                            shapes_p += [{x1_: mul(d1_, k1_ * gp_)} for d1_ in ((1.0, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0),
+                                                                                 (1.0, 1.0), (-1.0, 1.0), (1.0, -1.0), (-1.0, -1.0))]
+                cmean_ = mean([pos[o_] for o_ in core_])
+
+                def outward(q_, shp_):          # end products pointing away from the rest (bigger = better)
+                    return sum(0.5 * P.base_spacing for x_ in leaves_
+                               if dist(add(q_, shp_[x_]), cmean_) > dist(q_, cmean_) + 1.0) - \
+                        sum(max(0.0, dist(shp_[x_], (0.0, 0.0)) - P.base_spacing) for x_ in leaves_) + \
+                        sum(0.5 * P.base_spacing for x_ in leaves_ if abs(shp_[x_][0]) < 0.5 or abs(shp_[x_][1]) < 0.5) + \
+                        sum(0.3 * P.base_spacing for x_ in leaves_ if abs(dot(unit(shp_[x_]), F)) < 0.1)   # in a row
+
+                def free_(q_, shp_):        # the whole group (m_ and its end products) lands on free spots
+                    pts2 = [q_] + [add(q_, shp_[x_]) for x_ in leaves_]
+                    if top_pull is not None and any(dot(p2, F) < top_pull - 1.0 for p2 in pts2):
+                        return False            # never above a start metabolite
+                    return all(dist(p2, q2) >= 0.7 * D for p2 in pts2 for q2 in others_)
+                best_ = sorted((pull_cost(m_, q_, core_) - 0.3 * outward(q_, shp_), 0, k_s, q_)
+                               for q_ in cands_
+                               if pull_cost(m_, q_, core_) < cost0 - 0.75 * P.base_spacing
+                               and all(x_ >= y_ for x_, y_ in zip(n_regular(q_), reg0))
+                               for k_s, shp_ in enumerate(shapes_p) if free_(q_, shp_))
+                for cq_, _out, k_s, q_ in best_[:150]:
                     sn_ = (dict(pos), dict(rpos), dict(raxis))
                     before_, crowd0 = bad_total(), crowded_rr()
                     pos[m_] = q_
+                    for x_ in leaves_:
+                        pos[x_] = add(q_, shapes_p[k_s][x_])
                     recentre()
-                    if clear_all({m_}) and bad_total() <= before_ and crowded_rr() <= crowd0:
+                    # a branch far away (more than 3 spacings shorter when pulled in) may cost one
+                    # crossing: a long line across the map is worse than one short crossing
+                    allow_ = 1 if leaves_ and cost0 - pull_cost(m_, q_, core_) > 3 * P.base_spacing else 0
+                    if clear_all({m_, *leaves_}) and bad_total() <= before_ + allow_ and crowded_rr() <= crowd0 + allow_:
                         moved_any = True
                         break
                     pos.update(sn_[0]); rpos.update(sn_[1]); raxis.update(sn_[2])
@@ -2770,6 +2826,24 @@ def _layout_component(pw: Pathway, P: Params, prev: Previous, roles: dict[str, R
                         shift_ = (top_ - low_) + k_ * gs_
                         cands_s.append({c: add(add(shp_[c], mul(F, shift_)), lat_) for c in group_})
             inc_r = sorted({r_ for c in group_ for r_ in incident.get(c, []) if r_ in rpos})
+            # also: the branch close to the reaction that links it to the rest (LPMO next to
+            # cellulose), on any free grid spot level with or below the start row
+            link_r = [r_ for r_ in inc_r if any(x_ not in group_ and x_ in pos
+                                                for x_ in roles[r_].main_sub + roles[r_].main_prod)]
+            if len(rpos) <= 80:
+                for r_ in link_r:
+                    R0_ = rpos[r_]
+                    for shp_ in shapes_:
+                        for i_ in range(-8, 9):
+                            for j_ in range(-2, 7):
+                                q_ = add(add(R0_, mul(S_, i_ * gs_)), mul(F, j_ * gs_))
+                                q_ = (round(q_[0] / gs_) * gs_, round(q_[1] / gs_) * gs_)
+                                if dot(q_, F) < top_ - 1.0:
+                                    continue
+                                off_ = sub(q_, shp_[m_])
+                                cand_ = {c: add(shp_[c], off_) for c in group_}
+                                if all(dot(p_, F) >= top_ - 1.0 for p_ in cand_.values()):
+                                    cands_s.append(cand_)
             st0_ = pos[starts_here[0]]
 
             def place_key(bad_):

@@ -161,11 +161,14 @@ and a bent main line costs more than a bent branch.
 3. **Equal steps.** A metabolite between two linked neighbours on one straight line moves halfway
    between them, staying on the grid and taking its branch with it. This only happens if it makes
    the spacing more even overall and adds no crossing, line through a node or node contact.
-4. **Pull in.** A metabolite with two or more partners that ended up far from them (the map grew
-   around it) moves to a free grid point near the centre of its partners. Its lines must get clearly
-   shorter (≥ 0.75 × spacing), it may not lose a straight (horizontal/vertical) or 45° line, and
-   nothing may get worse: no crossing, line through a node, touching nodes or reactions bunched
-   together.
+4. **Pull in.** A metabolite that ended up far from its partners (the map grew around it, or the
+   crossing search pushed it away) moves to a free grid point near them. End products that hang
+   only from it move along (cellopentaono-lactone with C1/C4-oxidized…): straight on or at 45°,
+   at the normal distance, preferably pointing away from the rest and in a row. Its lines must get
+   clearly shorter (≥ 0.75 × spacing), it may not lose a straight or 45° line, it never goes above
+   a start metabolite, and nothing may get worse: no crossing, line through a node, touching nodes
+   or reactions bunched together. Only a branch with end products that comes more than 3 spacings
+   closer may cost one crossing.
 5. **Squares.** Four metabolites in a loop (two routes from a to c, e.g. 2-hydroxymuconate
    semialdehyde → 2-oxopent-4-enoate directly, or via 2-hydroxy-2,4-hexadienedioate and
    2-oxo-3-hexenedioate) whose other two members have no further partners are drawn as a rectangle
