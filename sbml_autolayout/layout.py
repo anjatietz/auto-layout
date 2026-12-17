@@ -2806,6 +2806,12 @@ def _layout_component(pw: Pathway, P: Params, prev: Previous, roles: dict[str, R
             if not above:
                 break
             m_ = above[0]
+            # move the whole branch that sticks out above the start row, not just its tip: climb
+            # from the topmost node to the root of the part that lies above the row, so the branch
+            # is moved / mirrored as one piece and keeps its shape (a straight chain stays straight)
+            while (parent.get(m_) in pos and parent[m_] not in starts_here
+                   and dot(pos[parent[m_]], F) < top_ - 1.0):
+                m_ = parent[m_]
             group_ = [m_] + [c for c in subtree(m_) if c != m_]
             group_ += [c for c in above if c not in group_ and parent.get(c) in group_]
             if any(c in pin_met or c in L.ring_met for c in group_):
