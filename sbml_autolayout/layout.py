@@ -183,6 +183,7 @@ class Params:
     box_max: float = 110.0           # sbgn: largest width of a name box (px); longer names wrap
     box_lines: int = 2               # sbgn: at most this many lines per box, then the name is shortened
     port: float = 0.0                # length of the process-node ports (set for sbgn)
+    label_room: bool = True          # more spacing when many name labels need leader lines (off for viewers that write the names inside the nodes)
     node_sizes: dict = field(default_factory=dict) # (fork) real node sizes of the viewer: id -> (width, height) in px, metabolites AND
 
 
@@ -877,7 +878,7 @@ def compute_layout(pw: Pathway, P: Params | None = None, previous: Previous | No
         Lc = _layout_component(sub_pw, Pc, prev, sub_roles(), flipped & set(rids), foreign, drains)
         pinned = bool(pinned_ids & (set(Lc.met_pos) | set(Lc.rxn_pos)))
         # too dense (many labels had to move away from their node): give it more room
-        for _ in range(2):
+        for _ in range(2 if P.label_room else 0):
             leaders = sum(lb.leader for lb in Lc.labels.values())
             if pinned or not Lc.labels or leaders <= 0.08 * max(1.0, P_meta.density) * len(Lc.labels):
                 break
